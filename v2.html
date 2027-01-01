@@ -209,7 +209,8 @@
 
       const PHI = (Math.sqrt(5) - 1) / 2;
       const PHI_POW = [1];
-      for (let i = 1; i <= 160; i++) PHI_POW.push(PHI_POW[i - 1] * PHI);
+      for (let i = 1; i <= 160; i++) PHI_POW.push(Math.pow(PHI, i));
+      function fmtDelta(d, digits) { return Math.abs(d) < 1e-4 ? d.toExponential(2) : d.toFixed(digits); }
       const SANS = '"Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif';
       const MONO = 'ui-monospace, Menlo, Consolas, monospace';
       const SUP = { 0: '⁰', 1: '¹', 2: '²', 3: '³', 4: '⁴', 5: '⁵', 6: '⁶', 7: '⁷', 8: '⁸', 9: '⁹' };
@@ -227,6 +228,7 @@
         removedBelow: new Set(),
         addedAbove: new Set(),
         history: [],
+        redoStack: [],
         selected: null,
         targetX: 0,
         showWeights: true,
@@ -452,19 +454,20 @@
         if (!Number.isInteger(mx) || !Number.isInteger(my)) return false;
         if (Math.abs(dx - sx) + Math.abs(dy - sy) !== 2 || (sx !== dx && sy !== dy)) return false;
         if (!hasPeg(sx, sy) || !hasPeg(mx, my) || hasPeg(dx, dy)) return false;
-        const delta = weight(dx, dy) - weight(sx, sy) - weight(mx, my);
-        const isZero = Math.abs(delta) < 1e-9;
+        const isZero = distToT(dx, dy) === distToT(sx, sy) - 2;
+        const delta = isZero ? 0 : (weight(dx, dy) - weight(sx, sy) - weight(mx, my));
         setPeg(sx, sy, false);
         setPeg(mx, my, false);
         setPeg(dx, dy, true);
         state.history.push({ sx: sx, sy: sy, mx: mx, my: my, dx: dx, dy: dy });
+        state.redoStack = [];
         state.selected = null;
         const now = performance.now();
         state.anim = { sx: sx, sy: sy, dx: dx, dy: dy, startTime: now, duration: reduceMotion ? 0 : 175 };
         state.ripples.push({ x: mx, y: my, startTime: now, color: isZero ? '#10b981' : '#f43f5e' });
         state.floatTexts.push({
           wx: dx, wy: dy + 0.45,
-          text: isZero ? 'ΔΣ = 0' : 'ΔΣ = ' + delta.toFixed(4),
+          text: isZero ? 'ΔΣ = 0' : 'ΔΣ = ' + fmtDelta(delta, 4),
           color: isZero ? '#34d399' : '#fb7185',
           startTime: now
         });
@@ -476,6 +479,7 @@
       function undo() {
         if (!state.history.length) return;
         const m = state.history.pop();
+        state.redoStack.push(m);
         setPeg(m.dx, m.dy, false);
         setPeg(m.sx, m.sy, true);
         setPeg(m.mx, m.my, true);
@@ -489,6 +493,18 @@
         });
         state.maxY = curMaxY;
         playTone(460, 0.04, 'sine', 0.045, 360);
+        updateHUD();
+      }
+      function redo() {
+        if (!state.redoStack.length) return;
+        const m = state.redoStack.pop();
+        if (!hasPeg(m.sx, m.sy) || !hasPeg(m.mx, m.my) || hasPeg(m.dx, m.dy)) return;
+        setPeg(m.sx, m.sy, false);
+        setPeg(m.mx, m.my, false);
+        setPeg(m.dx, m.dy, true);
+        state.history.push(m);
+        state.selected = null;
+        playTone(350, 0.08, 'triangle', 0.07, 480);
         updateHUD();
       }
       function resetTransient() {
@@ -507,6 +523,7 @@
         state.removedBelow.clear();
         state.addedAbove.clear();
         state.history = [];
+        state.redoStack = [];
         state.targetX = 0;
         state.maxY = 0;
         resetTransient();
@@ -1002,12 +1019,12 @@
       function loop(now) {
         rafId = 0;
         const active = isActive();
-        if (needsFrame || active || (!reduceMotion && now - lastDraw > 80)) {
+        if (needsFrame || active) {
           needsFrame = false;
           lastDraw = now;
           render(now);
         }
-        if (!document.hidden && (active || !reduceMotion || needsFrame)) rafId = requestAnimationFrame(loop);
+        if (!document.hidden && (active || needsFrame)) rafId = requestAnimationFrame(loop);
       }
       function requestRender() {
         needsFrame = true;
@@ -1074,10 +1091,18 @@
         } else state.isPanning = true;
       }
       function onPointerMove(e) {
-        if (!pointers.has(e.pointerId)) return;
         const pt = canvasPoint(e);
-        pointers.set(e.pointerId, { x: pt[0], y: pt[1] });
         const cell = screenToWorld(pt[0], pt[1]);
+        if (!pointers.has(e.pointerId)) {
+          if (e.pointerType === 'mouse') {
+            if (!state.hoverCell || state.hoverCell[0] !== cell[0] || state.hoverCell[1] !== cell[1]) {
+              state.hoverCell = cell;
+              requestRender();
+            }
+          }
+          return;
+        }
+        pointers.set(e.pointerId, { x: pt[0], y: pt[1] });
         state.hoverCell = cell;
         if (pointers.size >= 2) { applyPinch(); return; }
         if (state.dragPeg) {
@@ -1156,6 +1181,7 @@
       canvas.addEventListener('pointermove', onPointerMove);
       canvas.addEventListener('pointerup', function (e) { onPointerUp(e, false); });
       canvas.addEventListener('pointercancel', function (e) { onPointerUp(e, true); });
+      canvas.addEventListener('pointerleave', function () { if (!pointers.size && state.hoverCell) { state.hoverCell = null; requestRender(); } });
       canvas.addEventListener('contextmenu', function (e) { e.preventDefault(); });
       canvas.addEventListener('wheel', function (e) {
         e.preventDefault();
@@ -1192,7 +1218,8 @@
         if (e.metaKey || e.ctrlKey || e.altKey) return;
         if (e.key === 'Escape') { state.selected = null; requestRender(); return; }
         const k = e.key.toLowerCase();
-        if (k === 'z') { undo(); return; }
+        if (k === 'z') { if (e.shiftKey) redo(); else undo(); return; }
+        if (k === 'y') { redo(); return; }
         if (k === 'r') { resetGame(); return; }
         if (k === '0' || e.key === 'Home') { layout(); fitCurrent(); return; }
         if (k === '+' || k === '=') { zoomCenter(1.18); return; }
@@ -1221,10 +1248,15 @@
           fitCurrent();
         } else requestRender();
       }
-      window.addEventListener('resize', onWindowResize);
+      let resizeRaf = 0;
+      function scheduleResize() {
+        if (resizeRaf) return;
+        resizeRaf = requestAnimationFrame(function () { resizeRaf = 0; onWindowResize(); });
+      }
+      window.addEventListener('resize', scheduleResize);
       if (window.visualViewport) {
-        window.visualViewport.addEventListener('resize', onWindowResize);
-        window.visualViewport.addEventListener('scroll', onWindowResize);
+        window.visualViewport.addEventListener('resize', scheduleResize);
+        window.visualViewport.addEventListener('scroll', scheduleResize);
       }
       motionMq.addEventListener('change', function () { reduceMotion = motionMq.matches; requestRender(); });
       document.addEventListener('visibilitychange', function () {

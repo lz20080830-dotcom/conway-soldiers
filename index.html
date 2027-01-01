@@ -907,7 +907,8 @@
 
       const PHI = (Math.sqrt(5) - 1) / 2;
       const PHI_POW = [1];
-      for (let i = 1; i <= 160; i++) PHI_POW.push(PHI_POW[i - 1] * PHI);
+      for (let i = 1; i <= 160; i++) PHI_POW.push(Math.pow(PHI, i));
+      function fmtDelta(d, digits) { return Math.abs(d) < 1e-4 ? d.toExponential(2) : d.toFixed(digits); }
       const SANS = '"Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif';
       const MONO = 'ui-monospace, Menlo, Consolas, monospace';
       const SUP = { 0: '⁰', 1: '¹', 2: '²', 3: '³', 4: '⁴', 5: '⁵', 6: '⁶', 7: '⁷', 8: '⁸', 9: '⁹' };
@@ -994,6 +995,7 @@
         addedAbove: new Set(),
         selected: null,
         history: [],
+        redoStack: [],
         targetX: 0,
         showWeights: true,
         weightFormat: 'power',
@@ -1339,6 +1341,7 @@
         state.infinitePlane = true;
         clearSets();
         state.history = [];
+        state.redoStack = [];
         state.moveCount = 0;
         state.maxYReached = 0;
         resetTransient();
@@ -1354,6 +1357,7 @@
         state.infinitePlane = false;
         clearSets();
         state.history = [];
+        state.redoStack = [];
         state.moveCount = 0;
         resetTransient();
         const half = Math.floor(cols / 2);
@@ -1376,6 +1380,7 @@
         state.infinitePlane = lvl === 5;
         clearSets();
         state.history = [];
+        state.redoStack = [];
         state.moveCount = 0;
         state.maxYReached = 0;
         state.targetX = 0;
@@ -1406,8 +1411,19 @@
         ui.canvasHint.textContent = play
           ? '点击或拖拽棋子至绿圈跳跃 · 拖拽空白平移 · 滚轮或双指缩放'
           : '布阵模式：点击或涂抹起跑线下方 (y ≤ 0) 增减棋子';
+        if (!play && state.infinitePlane && (state.addedAbove.size > 0 || state.history.length > 0)) {
+          state.addedAbove.clear();
+          state.removedBelow.clear();
+          state.history = [];
+          state.redoStack = [];
+          state.moveCount = 0;
+          state.maxYReached = 0;
+          staticDirty = true;
+          showToast('进入布阵已重置起跑线上方状态以保持总势能 Σ ≤ 1', 'info');
+          updateUINow();
+        }
         if (!silent) playClickSound();
-        needsFrame = true;
+        requestRender();
       }
       function updateLevelListHighlight() {
         document.querySelectorAll('.level-item').forEach(function (btn) {
@@ -1431,12 +1447,12 @@
         if (!hasPeg(sx, sy) || !hasPeg(mx, my) || hasPeg(dx, dy)) return false;
         if (!fromDemo) stopDemo();
 
-        const wBefore = cellWeight(sx, sy) + cellWeight(mx, my);
-        const wAfter = cellWeight(dx, dy);
-        const delta = wAfter - wBefore;
-        const isConserved = Math.abs(delta) < 1e-9;
         const dSrc = cellDist(sx, sy);
         const dDst = cellDist(dx, dy);
+        const isConserved = dDst === dSrc - 2;
+        const wBefore = cellWeight(sx, sy) + cellWeight(mx, my);
+        const wAfter = cellWeight(dx, dy);
+        const delta = isConserved ? 0 : (wAfter - wBefore);
         let jumpType = '向目标跳';
         if (dDst === dSrc) jumpType = '等距跳';
         else if (dDst > dSrc) jumpType = '远离跳';
@@ -1445,6 +1461,7 @@
         setPeg(mx, my, false);
         setPeg(dx, dy, true);
         state.history.push({ src: [sx, sy], mid: [mx, my], dst: [dx, dy], delta: delta, isConserved: isConserved, jumpType: jumpType });
+        state.redoStack = [];
         state.moveCount++;
         state.selected = null;
         const prevMax = state.maxYReached;
@@ -1459,7 +1476,7 @@
         state.floatTexts.push({
           wx: dx,
           wy: dy + 0.45,
-          text: isConserved ? 'ΔΣ = 0' : 'ΔΣ = ' + delta.toFixed(4),
+          text: isConserved ? 'ΔΣ = 0' : 'ΔΣ = ' + fmtDelta(delta, 4),
           color: isConserved ? '#34d399' : '#fb7185',
           startTime: now
         });
@@ -1476,6 +1493,7 @@
         stopDemo();
         if (!state.history.length) return;
         const last = state.history.pop();
+        state.redoStack.push(last);
         setPeg(last.dst[0], last.dst[1], false);
         setPeg(last.src[0], last.src[1], true);
         setPeg(last.mid[0], last.mid[1], true);
@@ -1483,6 +1501,21 @@
         state.maxYReached = computeMaxY();
         resetTransient();
         playClickSound();
+        updateUINow();
+      }
+      function redoMove() {
+        stopDemo();
+        if (!state.redoStack.length) return;
+        const next = state.redoStack.pop();
+        if (!hasPeg(next.src[0], next.src[1]) || !hasPeg(next.mid[0], next.mid[1]) || hasPeg(next.dst[0], next.dst[1])) return;
+        setPeg(next.src[0], next.src[1], false);
+        setPeg(next.mid[0], next.mid[1], false);
+        setPeg(next.dst[0], next.dst[1], true);
+        state.history.push(next);
+        state.moveCount++;
+        state.maxYReached = Math.max(state.maxYReached, next.dst[1], computeMaxY());
+        resetTransient();
+        playJumpSound(next.isConserved);
         updateUINow();
       }
       function startDemo() {
@@ -1514,9 +1547,9 @@
           const move = moves[idx];
           performJump(move[0][0], move[0][1], move[1][0], move[1][1], true);
           idx++;
-          state.demoTimer = setTimeout(step, reduceMotion ? 0 : 440);
+          state.demoTimer = setTimeout(step, reduceMotion ? 260 : 440);
         }
-        state.demoTimer = setTimeout(step, reduceMotion ? 0 : 240);
+        state.demoTimer = setTimeout(step, reduceMotion ? 160 : 240);
       }
 
       function renderLog() {
@@ -1548,7 +1581,7 @@
           left.append(n, mv, typ);
           const badge = document.createElement('span');
           badge.className = 'log-delta ' + (item.isConserved ? 'is-zero' : 'is-neg');
-          badge.textContent = item.isConserved ? 'Δ = 0' : 'Δ = ' + item.delta.toFixed(5);
+          badge.textContent = item.isConserved ? 'Δ = 0' : 'Δ = ' + fmtDelta(item.delta, 5);
           row.append(left, badge);
           ui.jumpLog.appendChild(row);
         });
@@ -2055,12 +2088,12 @@
       function loop(now) {
         rafId = 0;
         const active = isActive();
-        if (needsFrame || active || (!reduceMotion && now - lastDraw > 80)) {
+        if (needsFrame || active) {
           needsFrame = false;
           lastDraw = now;
           render(now);
         }
-        if (!document.hidden && (active || !reduceMotion || needsFrame)) rafId = requestAnimationFrame(loop);
+        if (!document.hidden && (active || needsFrame)) rafId = requestAnimationFrame(loop);
       }
       function requestRender() {
         needsFrame = true;
@@ -2145,7 +2178,7 @@
           if (match) performJump(dp.sx, dp.sy, wx, wy, false);
           else state.selected = { x: dp.sx, y: dp.sy };
           state.hoverCell = null;
-          needsFrame = true;
+          requestRender();
           return;
         }
         state.dragPeg = null;
@@ -2181,7 +2214,7 @@
             playClickSound();
           }
         } else state.selected = null;
-        needsFrame = true;
+        requestRender();
       }
       function onPointerDown(e) {
         if (state.proofOpen) return;
@@ -2200,6 +2233,7 @@
         state.pinch = null;
         if (state.mode === 'edit' && cell[1] <= 0 && e.button === 0 && !e.shiftKey) {
           stopDemo();
+          if (state.history.length || state.redoStack.length) { state.history = []; state.redoStack = []; state.moveCount = 0; }
           state.editPaintValue = !hasPeg(cell[0], cell[1]);
           setPeg(cell[0], cell[1], state.editPaintValue);
           playClickSound();
@@ -2211,10 +2245,18 @@
         }
       }
       function onPointerMove(e) {
-        if (!pointers.has(e.pointerId)) return;
         const pt = canvasPoint(e);
-        pointers.set(e.pointerId, { x: pt[0], y: pt[1] });
         const cell = screenToWorld(pt[0], pt[1]);
+        if (!pointers.has(e.pointerId)) {
+          if (e.pointerType === 'mouse' && !state.proofOpen && !state.openPanel) {
+            if (!state.hoverCell || state.hoverCell[0] !== cell[0] || state.hoverCell[1] !== cell[1]) {
+              state.hoverCell = cell;
+              requestRender();
+            }
+          }
+          return;
+        }
+        pointers.set(e.pointerId, { x: pt[0], y: pt[1] });
         state.hoverCell = cell;
         if (pointers.size >= 2) {
           applyPinch();
@@ -2372,7 +2414,7 @@
       canvas.addEventListener('pointerup', function (e) { endPointer(e, false); });
       canvas.addEventListener('pointercancel', function (e) { endPointer(e, true); });
       canvas.addEventListener('pointerleave', function () {
-        if (!pointers.size) state.hoverCell = null;
+        if (!pointers.size && state.hoverCell) { state.hoverCell = null; requestRender(); }
       });
       canvas.addEventListener('contextmenu', function (e) { e.preventDefault(); });
       canvas.addEventListener('wheel', function (e) {
@@ -2396,12 +2438,14 @@
         if (e.key === 'Escape') {
           if (state.openPanel) setOpenPanel(null);
           else state.selected = null;
-          needsFrame = true;
+          requestRender();
           return;
         }
+        if (state.openPanel) return;
         if (e.metaKey || e.ctrlKey || e.altKey || isTypingTarget(e.target)) return;
         const k = e.key.toLowerCase();
-        if (k === 'z') { undoMove(); return; }
+        if (k === 'z') { if (e.shiftKey) redoMove(); else undoMove(); return; }
+        if (k === 'y') { redoMove(); return; }
         if (k === 'r') { loadLevel(state.level); return; }
         if (k === '0' || e.key === 'Home') { layout(); fitView(); return; }
         if (k === '+' || k === '=') { zoomCenter(1.18); return; }
@@ -2433,10 +2477,15 @@
         } else requestRender();
         updateDemoButton();
       }
-      window.addEventListener('resize', onWindowResize);
+      let resizeRaf = 0;
+      function scheduleResize() {
+        if (resizeRaf) return;
+        resizeRaf = requestAnimationFrame(function () { resizeRaf = 0; onWindowResize(); });
+      }
+      window.addEventListener('resize', scheduleResize);
       if (window.visualViewport) {
-        window.visualViewport.addEventListener('resize', onWindowResize);
-        window.visualViewport.addEventListener('scroll', onWindowResize);
+        window.visualViewport.addEventListener('resize', scheduleResize);
+        window.visualViewport.addEventListener('scroll', scheduleResize);
       }
       compactMq.addEventListener('change', updateDemoButton);
       motionMq.addEventListener('change', function () {
